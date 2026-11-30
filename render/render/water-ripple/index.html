@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>水滴波纹 · Render Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #071426; }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+  #water { z-index: 0; }
+  #overlay { z-index: 1; pointer-events: none; }
+  .grain {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none; opacity: .3;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.035 0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+  .upload-btn {
+    position: fixed; right: 20px; bottom: 20px; z-index: 3;
+    width: 44px; height: 44px; padding: 0;
+    display: grid; place-items: center;
+    border: 1px solid rgba(255,255,255,.38);
+    border-radius: 50%;
+    background: rgba(255,255,255,.16);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    color: #fff; cursor: pointer;
+    box-shadow: 0 4px 18px rgba(0,0,0,.18);
+    transition: opacity .6s ease, transform .6s ease, background .2s ease;
+  }
+  .upload-btn:hover { background: rgba(255,255,255,.3); transform: translateY(-2px); }
+  .upload-btn.hidden { opacity: 0; transform: translateY(14px) scale(.9); pointer-events: none; }
+  .upload-btn svg { width: 21px; height: 21px; }
+  #file { display: none; }
+  @media (prefers-reduced-motion: reduce) { .grain { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="water"></canvas>
+<canvas id="overlay"></canvas>
+<div class="grain"></div>
+
+<button class="upload-btn" id="uploadBtn" title="上传背景图片" aria-label="上传背景图片">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+    <circle cx="8.5" cy="9" r="1.5"/>
+    <path d="M4 17l5-5 3.5 3.5L16 12l4 4"/>
+  </svg>
+</button>
+<input id="file" type="file" accept="image/*">
+
+<script>
+(function () {
+  'use strict';
+
+  const CFG = {
+    maxRipples: 12,          // 着色器同时处理的波纹数
+    rippleLife: 2.8,         // 单圈波纹寿命（秒）
+    waveSpeed: 0.56,         // 波前扩散速度（宽高比单位/秒）
+    waveFreq: 46,            // 波纹频率
+    distortion: 0.019,       // 背景折射强度
+    dropGravity: 0.0012,     // 水滴重力 px/ms²
+    dropSpeed: 0.35,         // 水滴初速 px/ms
+    autoDropMinGap: 1700,    // 自动落水间隔 ms
+    autoDropMaxGap: 3600,
+  };
+
+  const water = document.getElementById('water');
+  const overlay = document.getElementById('overlay');
+  const octx = overlay.getContext('2d');
+  const btn = document.getElementById('uploadBtn');
+  const fileInput = document.getElementById('file');
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // 背景源：程序化纹理画布 + 用户上传的图片
+  const backdrop = document.createElement('canvas');
+  let uploadedImage = null;
+  let W = 0, H = 0, dpr = 1;
+
+  let ripples = [];   // { x, y, t, s }  x/y 为宽高比校正后的 UV 坐标
+  let drops = [];     // 下落中的水滴
+  let splashes = [];  // 落水溅起的小水珠
+  let nextDropAt = 0;
+  let lastTime = 0;
+  let useGL = true;
+
+  let gl = null, program = null, texture = null;
+  let uTime = null, uAspect = null, uRipples = null;
+  let rippleData = new Float32Array(CFG.maxRipples * 4);
+
+  const VS = [
+    'attribute vec2 a_position;',
+    'varying vec2 v_uv;',
+    'void main() {',
+    '  v_uv = a_position * 0.5 + 0.5;',
+    '  gl_Position = vec4(a_position, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  // 片元着色器：每个波纹按距离生成环带波形，偏移采样背景纹理，形成折射荡漾
+  const FS = [
+    'precision highp float;',
+    'varying vec2 v_uv;',
+    'uniform sampler2D u_image;',
+    'uniform float u_time;',
+    'uniform float u_aspect;',
+    'uniform vec4 u_ripples[' + CFG.maxRipples + '];',
+    'void main() {',
+    '  vec2 p = vec2(v_uv.x * u_aspect, v_uv.y);',
+    '  vec2 offset = vec2(0.0);',
+    '  float bright = 0.0;',
+    '  float dark = 0.0;',
+    '  for (int i = 0; i < ' + CFG.maxRipples + '; i++) {',
+    '    vec4 r = u_ripples[i];',
+    '    if (r.w <= 0.0) continue;',
+    '    float age = u_time - r.z;',
+    '    if (age < 0.0 || age > ' + CFG.rippleLife + ') continue;',
+    '    vec2 delta = p - r.xy;',
+    '    float d = length(delta);',
+    '    float band = d - age * ' + CFG.waveSpeed + ';',
+    '    float envelope = exp(-band * band * 34.0) * exp(-age * 0.95);',
+    '    float wave = sin(band * ' + CFG.waveFreq.toFixed(1) + ') * envelope * r.w;',
+    '    vec2 dir = d > 0.0001 ? delta / d : vec2(0.0);',
+    '    offset += dir * wave * ' + CFG.distortion + ';',
+    '    bright += max(wave, 0.0);',
+    '    dark += max(-wave, 0.0);',
+    '  }',
+    '  vec2 off = vec2(offset.x / u_aspect, offset.y);',
+    '  vec2 uv = clamp(v_uv + off, 0.002, 0.998);',
+    '  vec3 col;',
+    '  col.r = texture2D(u_image, clamp(uv + off * 0.08, 0.002, 0.998)).r;',
+    '  col.g = texture2D(u_image, uv).g;',
+    '  col.b = texture2D(u_image, clamp(uv - off * 0.08, 0.002, 0.998)).b;',
+    '  col += bright * vec3(0.85, 0.94, 1.0) * 0.16;',
+    '  col -= dark * vec3(0.3, 0.42, 0.6) * 0.12;',
+    '  gl_FragColor = vec4(col, 1.0);',
+    '}'
+  ].join('\n');
+
+  function nowSec() { return performance.now() / 1000; }
+
+  function compile(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.warn('Shader 编译失败:', gl.getShaderInfoLog(shader));
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  function initGL() {
+    gl = water.getContext('webgl', { alpha: false, antialias: false, depth: false });
+    if (!gl) return false;
+    const vs = compile(gl.VERTEX_SHADER, VS);
+    const fs = compile(gl.FRAGMENT_SHADER, FS);
+    if (!vs || !fs) return false;
+
+    program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.warn('Program 链接失败:', gl.getProgramInfoLog(program));
+      return false;
+    }
+    gl.useProgram(program);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1, 1, -1, -1, 1,
+      -1, 1, 1, -1, 1, 1
+    ]), gl.STATIC_DRAW);
+    const pos = gl.getAttribLocation(program, 'a_position');
+    gl.enableVertexAttribArray(pos);
+    gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+
+    texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    uTime = gl.getUniformLocation(program, 'u_time');
+    uAspect = gl.getUniformLocation(program, 'u_aspect');
+    uRipples = gl.getUniformLocation(program, 'u_ripples');
+    gl.uniform1i(gl.getUniformLocation(program, 'u_image'), 0);
+    return true;
+  }
+
+  // 程序化背景：渐变 + 光斑 + 微粒，纹理细节能让波纹扭曲更明显
+  function drawProceduralBackdrop(g) {
+    const base = g.createLinearGradient(0, 0, W, H);
+    base.addColorStop(0, '#0a1d3d');
+    base.addColorStop(0.45, '#12405e');
+    base.addColorStop(1, '#221f52');
+    g.fillStyle = base;
+    g.fillRect(0, 0, W, H);
+
+    const spots = [
+      [0.18, 0.22, 0.42, 'rgba(94,224,255,0.38)'],
+      [0.78, 0.18, 0.38, 'rgba(255,167,205,0.30)'],
+      [0.62, 0.76, 0.46, 'rgba(124,131,255,0.34)'],
+      [0.28, 0.82, 0.34, 'rgba(255,214,150,0.22)'],
+    ];
+    for (const [nx, ny, r, color] of spots) {
+      const x = nx * W, y = ny * H, rad = Math.max(W, H) * r;
+      const glow = g.createRadialGradient(x, y, 0, x, y, rad);
+      glow.addColorStop(0, color);
+      glow.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = glow;
+      g.fillRect(0, 0, W, H);
+    }
+
+    for (let i = 0; i < 160; i++) {
+      g.beginPath();
+      g.arc(Math.random() * W, Math.random() * H, 0.6 + Math.random() * 1.5, 0, Math.PI * 2);
+      g.fillStyle = 'rgba(235,250,255,' + (0.08 + Math.random() * 0.28) + ')';
+      g.fill();
+    }
+  }
+
+  function renderBackdrop() {
+    backdrop.width = Math.max(1, Math.floor(W));
+    backdrop.height = Math.max(1, Math.floor(H));
+    const g = backdrop.getContext('2d');
+
+    if (uploadedImage) {
+      const ir = uploadedImage.width / uploadedImage.height;
+      const cr = W / H;
+      let sw, sh, sx, sy;
+      if (ir > cr) {
+        sh = uploadedImage.height; sw = sh * cr;
+        sx = (uploadedImage.width - sw) / 2; sy = 0;
+      } else {
+        sw = uploadedImage.width; sh = sw / cr;
+        sx = 0; sy = (uploadedImage.height - sh) / 2;
+      }
+      g.drawImage(uploadedImage, sx, sy, sw, sh, 0, 0, W, H);
+    } else {
+      drawProceduralBackdrop(g);
+    }
+
+    const vignette = g.createRadialGradient(
+      W / 2, H / 2, Math.min(W, H) * 0.28,
+      W / 2, H / 2, Math.max(W, H) * 0.76
+    );
+    vignette.addColorStop(0, 'rgba(0,0,0,0)');
+    vignette.addColorStop(1, 'rgba(2,8,24,0.42)');
+    g.fillStyle = vignette;
+    g.fillRect(0, 0, W, H);
+
+    if (useGL && gl && texture) {
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, backdrop);
+    } else if (!useGL) {
+      water.style.backgroundImage = 'url(' + backdrop.toDataURL('image/jpeg', 0.9) + ')';
+      water.style.backgroundSize = 'cover';
+    }
+  }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    water.width = Math.max(1, Math.floor(W));
+    water.height = Math.max(1, Math.floor(H));
+    overlay.width = Math.floor(W * dpr);
+    overlay.height = Math.floor(H * dpr);
+    overlay.style.width = W + 'px';
+    overlay.style.height = H + 'px';
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (useGL && gl) gl.viewport(0, 0, water.width, water.height);
+    renderBackdrop();
+  }
+
+  function addRipple(x, y, strength) {
+    const aspect = W / H;
+    ripples.push({
+      x: (x / W) * aspect,
+      y: 1 - y / H,
+      t: nowSec(),
+      s: strength || 1,
+    });
+    if (ripples.length > CFG.maxRipples) ripples.shift();
+  }
+
+  function spawnSplash(x, y) {
+    const count = 4 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < count; i++) {
+      splashes.push({
+        x, y,
+        vx: (Math.random() - 0.5) * 0.32,
+        vy: -0.18 - Math.random() * 0.3,
+        r: 1.4 + Math.random() * 1.8,
+        life: 0,
+        maxLife: 420 + Math.random() * 260,
+      });
+    }
+  }
+
+  function spawnDrop() {
+    drops.push({
+      x: W * (0.1 + Math.random() * 0.8),
+      y: -16,
+      ty: H * (0.16 + Math.random() * 0.68),
+      vy: CFG.dropSpeed * (0.85 + Math.random() * 0.4),
+      r: 4 + Math.random() * 2.5,
+    });
+  }
+
+  function drawDrop(d) {
+    octx.save();
+    octx.translate(d.x, d.y);
+    octx.beginPath();
+    octx.moveTo(0, -d.r * 1.6);
+    octx.quadraticCurveTo(d.r * 1.15, d.r * 0.1, 0, d.r);
+    octx.quadraticCurveTo(-d.r * 1.15, d.r * 0.1, 0, -d.r * 1.6);
+    octx.fillStyle = 'rgba(196,235,255,0.86)';
+    octx.fill();
+    octx.beginPath();
+    octx.ellipse(-d.r * 0.25, -d.r * 0.2, d.r * 0.18, d.r * 0.42, -0.3, 0, Math.PI * 2);
+    octx.fillStyle = 'rgba(255,255,255,0.85)';
+    octx.fill();
+    octx.restore();
+  }
+
+  function drawFallbackRipple(r, t) {
+    const age = t - r.t;
+    if (age < 0 || age > CFG.rippleLife) return;
+    const x = (r.x / (W / H)) * W;
+    const y = (1 - r.y) * H;
+    for (let k = 0; k < 3; k++) {
+      const radius = Math.max(0, age * CFG.waveSpeed * H - k * 22);
+      octx.beginPath();
+      octx.arc(x, y, radius, 0, Math.PI * 2);
+      octx.strokeStyle = 'rgba(220,245,255,' + (0.35 * Math.exp(-age * 1.1) * r.s) + ')';
+      octx.lineWidth = 2;
+      octx.stroke();
+    }
+  }
+
+  function updateOverlay(dt, t) {
+    octx.clearRect(0, 0, W, H);
+
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      d.vy += CFG.dropGravity * dt;
+      d.y += d.vy * dt;
+      if (d.y >= d.ty) {
+        addRipple(d.x, d.ty, 0.9 + Math.random() * 0.25);
+        spawnSplash(d.x, d.ty);
+        drops.splice(i, 1);
+      } else {
+        drawDrop(d);
+      }
+    }
+
+    for (let i = splashes.length - 1; i >= 0; i--) {
+      const s = splashes[i];
+      s.life += dt;
+      s.vy += CFG.dropGravity * 1.6 * dt;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      if (s.life >= s.maxLife || s.y > H + 20) { splashes.splice(i, 1); continue; }
+      octx.beginPath();
+      octx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      octx.fillStyle = 'rgba(225,248,255,' + (0.7 * (1 - s.life / s.maxLife)) + ')';
+      octx.fill();
+    }
+
+    if (!useGL) for (const r of ripples) drawFallbackRipple(r, t);
+  }
+
+  function frame(now) {
+    const dt = Math.min(now - lastTime, 50);
+    lastTime = now;
+    const t = nowSec();
+
+    if (!reducedMotion && now >= nextDropAt) {
+      spawnDrop();
+      nextDropAt = now + CFG.autoDropMinGap +
+        Math.random() * (CFG.autoDropMaxGap - CFG.autoDropMinGap);
+    }
+
+    updateOverlay(dt, t);
+
+    if (useGL && gl && program) {
+      rippleData.fill(0);
+      for (let i = 0; i < ripples.length; i++) {
+        const r = ripples[i];
+        rippleData[i * 4] = r.x;
+        rippleData[i * 4 + 1] = r.y;
+        rippleData[i * 4 + 2] = r.t;
+        rippleData[i * 4 + 3] = r.s;
+      }
+      gl.useProgram(program);
+      gl.uniform1f(uTime, t);
+      gl.uniform1f(uAspect, W / H);
+      gl.uniform4fv(uRipples, rippleData);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+
+    ripples = ripples.filter(r => t - r.t < CFG.rippleLife);
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.upload-btn')) return;
+    addRipple(e.clientX, e.clientY, 1.15);
+    spawnSplash(e.clientX, e.clientY);
+  });
+
+  btn.addEventListener('click', () => {
+    fileInput.click();
+  });
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        uploadedImage = img;
+        renderBackdrop();
+        addRipple(W / 2, H / 2, 1.4);
+        btn.classList.add('hidden');
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(resize, 150);
+  });
+
+  useGL = initGL();
+  resize();
+  nextDropAt = performance.now() + 900;
+  lastTime = performance.now();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
